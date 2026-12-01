@@ -7,6 +7,7 @@ import Constants from '../constants';
 const DISCORD_AUTHORIZE = 'https://discord.com/oauth2/authorize';
 const OPENID_NS = 'http://specs.openid.net/auth/2.0';
 const OPENID_SELECT = 'http://specs.openid.net/auth/2.0/identifier_select';
+const POST_TIMEOUT_MS = 30000;
 const STEAM_LOGIN = 'https://steamcommunity.com/openid/login';
 
 const MISMATCH = 'The sign-in answer is missing, or isn\'t the one this browser asked for.';
@@ -68,7 +69,7 @@ class AuthProvidersService extends Service {
 
 	// What a provider ([provider]: 'steam' or 'discord') sent the player back with, on the return
 	// page ([query]): { intent ('signIn' or 'link'), proof (for signInWith or link), cancelled }.
-	// The trip is read once. Discord's answer must carry the state this browser sent it with.
+	// The trip is read once. The answer must carry the state this browser sent it with.
 	takeReturn(provider, query) {
 		let trip = null;
 		try {
@@ -84,6 +85,8 @@ class AuthProvidersService extends Service {
 			const params = Object.fromEntries(Object.entries(query).filter(([ key ]) => key.startsWith('openid.')));
 			if (params['openid.mode'] !== 'id_res')
 				return { intent, proof: null, cancelled: true };
+			if ((trip?.provider !== 'steam') || !trip.state || (query.state !== trip.state))
+				return { intent, proof: null, cancelled: false };
 			return { intent, proof: { type: 'steam', params }, cancelled: false };
 		}
 
@@ -148,20 +151,21 @@ class AuthProvidersService extends Service {
 		return await this._post(correlationId, 'unlink', this._paths().unlink, { type, id }, true);
 	}
 
+	// Trades the renewal key, an HttpOnly cookie the browser sends and the page never sees, for a
+	// new sign-in: { token, user, renewalExpiresAt }, and a new cookie. [renewal] is only for a key
+	// kept in localStorage before the cookie, posted once to trade it for one. The answer is marked
+	// unreachable when the auth server couldn't be reached or failed rather than refused
+	// (ServerTokenAuthService keeps the sign-in and tries again then).
+	async renew(correlationId, renewal = null) {
+		return await this._post(correlationId, 'renew', this._paths().renew, renewal ? { renewal } : {});
+	}
+
+	// Deletes the renewal key and its cookie on the auth server, on sign-out.
+	async revoke(correlationId) {
+		return await this._post(correlationId, 'revoke', this._paths().signOut, {});
+	}
+
 	// The backend config entry for the auth server.
-	// Trades a renewal key for a new sign-in: { token, user, renewal, renewalExpiresAt }. The
-	// answer is marked unreachable when the auth server couldn't be reached or failed rather than
-	// refused (ServerTokenAuthService keeps the key and tries again then).
-	async renew(correlationId, renewal) {
-		return await this._post(correlationId, 'renew', this._paths().renew, { renewal });
-	}
-
-	// Deletes a renewal key on the auth server, on sign-out. Best effort: signing out of the browser
-	// doesn't wait on it.
-	async revoke(correlationId, renewal) {
-		return await this._post(correlationId, 'revoke', this._paths().signOut, { renewal });
-	}
-
 	_backendKey() {
 		return 'auth';
 	}
@@ -190,8 +194,8 @@ class AuthProvidersService extends Service {
 			firebase: 'users/firebase/verify',
 			link: 'users/link',
 			linkConfirm: 'users/link/confirm',
-			renew: 'users/renew',
-			signOut: 'users/signOut',
+			renew: 'users/renewal',
+			signOut: 'users/renewal/signOut',
 			steam: 'users/steam/verify',
 			unlink: 'users/unlink'
 		};
@@ -199,12 +203,15 @@ class AuthProvidersService extends Service {
 
 	// Posts to the auth server ([signedIn]: with the session's token) and answers its results.
 	// Straight through fetch, not the REST service, so the reason the server refused with always
-	// reaches the player.
+	// reaches the player. With the browser's cookies, so a sign-in's answer can set the renewal
+	// cookie and a renewal can send it, also to an auth server on another origin (one whose CORS
+	// allows this page's origin with credentials).
 	async _post(correlationId, method, url, body, signedIn) {
 		const config = this._config.getBackend(correlationId, this._backendKey());
 		if (!config?.baseUrl)
 			return this._error('AuthProvidersService', method, `No sign-in server is configured (the "${this._backendKey()}" backend).`, null, null, null, correlationId);
 
+		const signal = AbortSignal.timeout(config.timeout ? config.timeout : POST_TIMEOUT_MS);
 		let response;
 		try {
 			const baseUrl = config.baseUrl.endsWith('/') ? config.baseUrl : `${config.baseUrl}/`;
@@ -222,17 +229,24 @@ class AuthProvidersService extends Service {
 			}
 			response = await fetch(`${baseUrl}${url}`, {
 				method: 'POST',
+				credentials: 'include',
 				headers,
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				signal
 			});
 		}
 		catch (err) {
-			const unreachable = this._error('AuthProvidersService', method, `Couldn't reach the sign-in server at ${config.baseUrl}.`, err, null, null, correlationId);
-			unreachable.unreachable = true;
-			return unreachable;
+			return this._unreachable(correlationId, method, config, err);
 		}
 
-		const answer = await response.json().catch(() => null);
+		let answer = null;
+		try {
+			answer = await response.json();
+		}
+		catch (err) {
+			if (signal.aborted)
+				return this._unreachable(correlationId, method, config, err);
+		}
 		if (!response.ok || !answer?.success) {
 			const reason = answer?.message ?? (response.status === 401 ? 'The sign-in server refused the request (check the API key, or sign in again).' : `The sign-in server answered ${response.status}.`);
 			const failed = this._error('AuthProvidersService', method, reason, null, null, null, correlationId);
@@ -255,7 +269,8 @@ class AuthProvidersService extends Service {
 		}
 	}
 
-	// Posts a sign-in proof and keeps the sign-in the auth server answers with ({ token, user }).
+	// Posts a sign-in proof and keeps the sign-in the auth server answers with ({ token, user, and
+	// renewalExpiresAt when it set a renewal cookie }).
 	async _signInWith(correlationId, method, url, body, signedIn) {
 		const response = await this._post(correlationId, method, url, body, signedIn);
 		if (!response.success)
@@ -264,7 +279,7 @@ class AuthProvidersService extends Service {
 			return this._error('AuthProvidersService', method, 'The sign-in server answered without a sign-in.', null, null, null, correlationId);
 
 		const serviceAuth = this._injector.getService(LibraryClientConstants.InjectorKeys.SERVICE_AUTH);
-		await serviceAuth.signedIn(correlationId, response.results.token, response.results.user, response.results.renewal ?? null);
+		await serviceAuth.signedIn(correlationId, response.results.token, response.results.user, response.results.renewalExpiresAt ?? null);
 		return this._success(correlationId);
 	}
 
@@ -278,7 +293,7 @@ class AuthProvidersService extends Service {
 			return this._error('AuthProvidersService', '_startDiscord', 'No external.discord clientId and returnUrl in the config.', null, null, null, correlationId);
 		const returnUrl = new URL(discord.returnUrl, window.location.origin).toString();
 
-		const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+		const state = this._state();
 		if (!this._saveTrip('discord', intent, state))
 			return this._error('AuthProvidersService', '_startDiscord', 'This browser won\'t keep the sign-in while Discord asks you (storage is blocked).', null, null, null, correlationId);
 
@@ -301,20 +316,26 @@ class AuthProvidersService extends Service {
 		const configured = this._external().steam?.returnUrl;
 		if (!configured)
 			return this._error('AuthProvidersService', '_startSteam', 'No external.steam.returnUrl in the config.', null, null, null, correlationId);
-		const returnUrl = new URL(configured, window.location.origin).toString();
+		const returnUrl = new URL(configured, window.location.origin);
 
-		if (!this._saveTrip('steam', intent, null) && (intent === 'link'))
-			return this._error('AuthProvidersService', '_startSteam', 'This browser won\'t keep the link while Steam signs you in (storage is blocked).', null, null, null, correlationId);
+		const state = this._state();
+		if (!this._saveTrip('steam', intent, state))
+			return this._error('AuthProvidersService', '_startSteam', 'This browser won\'t keep the sign-in while Steam asks you (storage is blocked).', null, null, null, correlationId);
+		returnUrl.searchParams.set('state', state);
 
 		const url = new URL(STEAM_LOGIN);
 		url.searchParams.set('openid.ns', OPENID_NS);
 		url.searchParams.set('openid.mode', 'checkid_setup');
-		url.searchParams.set('openid.return_to', returnUrl);
-		url.searchParams.set('openid.realm', new URL(returnUrl).origin);
+		url.searchParams.set('openid.return_to', returnUrl.toString());
+		url.searchParams.set('openid.realm', returnUrl.origin);
 		url.searchParams.set('openid.identity', OPENID_SELECT);
 		url.searchParams.set('openid.claimed_id', OPENID_SELECT);
 		window.location.assign(url.toString());
 		return this._success(correlationId);
+	}
+
+	_state() {
+		return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 	}
 
 	// The prefix of this service's sessionStorage keys; the app's name keeps them apart.
@@ -324,6 +345,12 @@ class AuthProvidersService extends Service {
 
 	_tripKey() {
 		return `${this._storagePrefix()}.signInTrip`;
+	}
+
+	_unreachable(correlationId, method, config, err) {
+		const unreachable = this._error('AuthProvidersService', method, `Couldn't reach the sign-in server at ${config.baseUrl}.`, err, null, null, correlationId);
+		unreachable.unreachable = true;
+		return unreachable;
 	}
 }
 

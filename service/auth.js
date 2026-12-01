@@ -10,34 +10,40 @@ import Constants from '../constants';
 // renewal couldn't reach the server.
 const RENEW_BEFORE_MS = 5 * 60 * 1000;
 const RETRY_MS = 60 * 1000;
-// How long a tab whose key was refused waits for another tab that used the key first to save the
-// new one, before it gives up on the sign-in.
+// How long a tab whose renewal was refused waits for another tab that renewed first to save the
+// new sign-in, before it gives up on the sign-in.
 const RACE_WAIT_MS = 3000;
 const RACE_STEP_MS = 250;
+// Where every app kept its sign-in before the storage key was the app's own.
+const LEGACY_STORAGE_KEY = 'thzero.auth';
 
 // The browser's session with the app's own auth server. A sign-in (AuthProvidersService: Google,
-// Steam, Discord) proves the player to the auth server, which answers with its own short-lived JWT,
-// the user and a renewal key; signedIn() keeps them, in the store (the REST services send the token
-// from there) and in localStorage.
-// Renewal: a few minutes before the JWT expires, or on a later visit after it has, the key is
-// traded for a new JWT and key (AuthProvidersService.renew, injected as SERVICE_AUTH_PROVIDERS), so
-// the player stays signed in until the key goes unused for its lifetime (the auth server's, 30 days
-// by default). Each key works once; tabs share the newest through localStorage, so one tab's
-// renewal reaches the others. Tabs renew one at a time (a Web Lock), and a tab that still loses
-// the race (its key refused because another tab just used it) takes the other tab's new sign-in
-// rather than signing out, which would erase it for every tab. Signing out deletes the key on the server.
-// A renewal the server didn't answer (out of reach, or failing) keeps the sign-in and the key and
-// tries again every minute; only a refused key signs the player out.
+// Steam, Discord) proves the player to the auth server, which answers with its own short-lived JWT
+// and the user, and sets a renewal key as an HttpOnly cookie the page never sees; signedIn() keeps
+// the token and user, in the store (the REST services send the token from there) and in
+// localStorage, with a note that the sign-in can be renewed.
+// Renewal: a few minutes before the JWT expires, or on a later visit after it has, the browser
+// trades the cookie for a new JWT and cookie (AuthProvidersService.renew, injected as
+// SERVICE_AUTH_PROVIDERS), so the player stays signed in until the key goes unused for its lifetime
+// (the auth server's, 30 days by default). Each key works once; the cookie is the browser's, so
+// every tab sends the newest, and tabs share the new token through localStorage. Tabs renew one at
+// a time (a Web Lock), and a tab that still loses the race takes the other tab's new sign-in rather
+// than signing out, which would erase it for every tab. Signing out deletes the key and its cookie
+// on the server.
+// A renewal the server didn't answer (out of reach, or failing) keeps the sign-in and tries again
+// every minute; only a refused key signs the player out.
 // Without a renewal key (an auth server that doesn't issue them), the sign-in lasts until the JWT
 // expires.
 // Inject it as the app's auth service. Call initialize() once the store exists, to pick up a
-// sign-in from an earlier visit. Override _storageKey for the app's storage, _signInRoute for its
+// sign-in from an earlier visit. The sign-in is kept under the auth backend's storageKey in the
+// config, or else a key made from its baseUrl (_storageKey). Override _signInRoute for the app's
 // sign-in page, and _setUser when the store's setUser doesn't suit the app's user.
 class ServerTokenAuthService extends BaseAuthService {
 	constructor() {
 		super();
 
 		this._serviceStore = null;
+		this._legacyRenewal = null;
 		this._renewing = null;
 		this._timer = null;
 		this._watching = false;
@@ -54,14 +60,17 @@ class ServerTokenAuthService extends BaseAuthService {
 	// token has expired but the key still works.
 	async initialize(correlationId) {
 		this._watch();
+		this._migrate();
 
 		const saved = this._load();
 		if (saved?.token && !this._expired(saved.token)) {
 			await this._apply(correlationId, saved.token, saved.user);
 			this._schedule(saved.token);
+			if (this._legacyRenewal)
+				await this._renew(correlationId);
 			return;
 		}
-		if (saved?.renewal && await this._renew(correlationId))
+		if (this._renewable(saved) && await this._renew(correlationId))
 			return;
 		if (await this._takeNewer(correlationId))
 			return;
@@ -90,22 +99,19 @@ class ServerTokenAuthService extends BaseAuthService {
 		LibraryClientUtility.$navRouter.push(this._signInRoute());
 	}
 
-	// A new sign-in: its token, user and renewal key (when the auth server issued one). A key from
-	// an earlier sign-in in this browser is deleted on the server.
-	async signedIn(correlationId, token, user, renewal = null) {
-		const previous = this._load()?.renewal;
-		this._save({ token, user, renewal });
+	// A new sign-in: its token and user, and [renewalExpiresAt] when the auth server set a renewal
+	// cookie with it.
+	async signedIn(correlationId, token, user, renewalExpiresAt = null) {
+		this._legacyRenewal = null;
+		this._save({ token, user, renewable: !!renewalExpiresAt });
 		await this._apply(correlationId, token, user);
 		this._schedule(token);
-		if (previous && (previous !== renewal))
-			this._providers()?.revoke(correlationId, previous);
 	}
 
 	async signOut(correlationId) {
-		const renewal = this._load()?.renewal;
+		this._legacyRenewal = null;
 		await this._signOutHere(correlationId);
-		if (renewal)
-			await this._providers()?.revoke(correlationId, renewal);
+		await this._providers()?.revoke(correlationId);
 	}
 
 	async _apply(correlationId, token, user) {
@@ -115,6 +121,11 @@ class ServerTokenAuthService extends BaseAuthService {
 		await this._serviceUser.setAuthCompleted(correlationId, true);
 		await this.announceToken(correlationId, user, token);
 		this._serviceEvent.emit(LibraryClientConstants.EventKeys.Auth.Auth, true);
+	}
+
+	// The auth server's backend config entry, as AuthProvidersService names it.
+	_backendKey() {
+		return this._providers()?._backendKey?.() ?? 'auth';
 	}
 
 	// The token's exp in milliseconds, read without checking the signature (the auth server checks
@@ -142,12 +153,46 @@ class ServerTokenAuthService extends BaseAuthService {
 		}
 	}
 
+	// A sign-in kept by an earlier version: moved from the storage key every app shared to this
+	// app's own, and its renewal key taken out of storage. That key is kept in memory for the one
+	// renewal that trades it for a cookie.
+	_migrate() {
+		const key = this._storageKey();
+		try {
+			if ((key !== LEGACY_STORAGE_KEY) && (localStorage.getItem(key) === null)) {
+				const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+				if (legacy !== null) {
+					localStorage.setItem(key, legacy);
+					localStorage.removeItem(LEGACY_STORAGE_KEY);
+				}
+			}
+		}
+		catch {
+			return;
+		}
+
+		const saved = this._load();
+		if (!saved?.renewal)
+			return;
+		const { renewal, ...rest } = saved;
+		this._legacyRenewal = String(renewal);
+		this._save({ ...rest, renewable: true });
+	}
+
+	_nearExpiry(token) {
+		return this._expiresAt(token) - Date.now() <= RENEW_BEFORE_MS;
+	}
+
 	// The sign-in service, which talks to the auth server.
 	_providers() {
 		return this._injector?.getService(Constants.InjectorKeys.SERVICE_AUTH_PROVIDERS) ?? null;
 	}
 
-	// Trades the saved renewal key for a new token and key. Answers whether the player is signed in
+	_renewable(saved) {
+		return !!(saved?.renewable || saved?.renewal);
+	}
+
+	// Trades the renewal cookie for a new token and cookie. Answers whether the player is signed in
 	// afterwards. One renewal at a time, across tabs too (a Web Lock, where the browser has them);
 	// a tab that finds another tab already renewed takes that.
 	_renew(correlationId) {
@@ -166,34 +211,37 @@ class ServerTokenAuthService extends BaseAuthService {
 		const saved = this._load();
 		// Another tab renewed since this one last looked: take its sign-in.
 		if (saved?.token && (saved.token !== this.token) && !this._nearExpiry(saved.token)) {
+			this._legacyRenewal = null;
 			await this._apply(correlationId, saved.token, saved.user);
 			this._schedule(saved.token);
 			return true;
 		}
 		const providers = this._providers();
-		if (!saved?.renewal || !providers)
+		if (!this._renewable(saved) || !providers)
 			return false;
 
-		const response = await providers.renew(correlationId, saved.renewal);
+		const response = await providers.renew(correlationId, this._legacyRenewal);
 		if (response?.success && response.results?.token) {
-			const { token, user, renewal } = response.results;
-			this._save({ token, user, renewal });
+			const { token, user } = response.results;
+			this._legacyRenewal = null;
+			this._save({ token, user, renewable: true });
 			await this._apply(correlationId, token, user);
 			this._schedule(token);
 			return true;
 		}
 
 		// The server couldn't be reached, or failed: it never said the key was bad, so keep the
-		// sign-in and the key, even when the token has run out (a computer waking up before its
-		// network, the server restarting), and try again in a minute. Only a refused key ends it.
+		// sign-in, even when the token has run out (a computer waking up before its network, the
+		// server restarting), and try again in a minute. Only a refused key ends it.
 		if (response?.unreachable) {
 			if (!this.token && saved.token)
 				await this._apply(correlationId, saved.token, saved.user);
 			this._scheduleIn(RETRY_MS);
 			return true;
 		}
+		this._legacyRenewal = null;
 
-		// Refused: another tab may have used the key first, and be about to save the new one.
+		// Refused: another tab may have renewed first, and be about to save the new sign-in.
 		if (await this._waitForNewer(correlationId))
 			return true;
 
@@ -208,7 +256,7 @@ class ServerTokenAuthService extends BaseAuthService {
 	// Renews now when the token is close to expiring, as when the page comes back from sleep or the
 	// network returns (a timer can fire late or not at all while the computer sleeps).
 	async _renewIfDue() {
-		if (!this.token || !this._load()?.renewal || !this._nearExpiry(this.token))
+		if (!this.token || !this._renewable(this._load()) || !this._nearExpiry(this.token))
 			return;
 		await this._renewOrSignOut(LibraryCommonUtility.correlationId());
 	}
@@ -219,33 +267,6 @@ class ServerTokenAuthService extends BaseAuthService {
 		if (await this._takeNewer(correlationId))
 			return;
 		await this._signOutHere(correlationId);
-	}
-
-	// Takes the sign-in another tab saved: a token other than this tab's that still works. Answers
-	// whether it did.
-	async _takeNewer(correlationId) {
-		const saved = this._load();
-		if (!saved?.token || (saved.token === this.token) || this._expired(saved.token))
-			return false;
-		await this._apply(correlationId, saved.token, saved.user);
-		this._schedule(saved.token);
-		return true;
-	}
-
-	// Waits a few seconds for another tab's sign-in (_takeNewer). Answers whether one came.
-	async _waitForNewer(correlationId) {
-		const until = Date.now() + this._raceWaitMs;
-		for (;;) {
-			if (await this._takeNewer(correlationId))
-				return true;
-			if (Date.now() >= until)
-				return false;
-			await new Promise((resolve) => setTimeout(resolve, RACE_STEP_MS));
-		}
-	}
-
-	_nearExpiry(token) {
-		return this._expiresAt(token) - Date.now() <= RENEW_BEFORE_MS;
 	}
 
 	_save(value) {
@@ -260,9 +281,9 @@ class ServerTokenAuthService extends BaseAuthService {
 		}
 	}
 
-	// Renews a few minutes before [token] expires, when there's a key to renew with.
+	// Renews a few minutes before [token] expires, when the sign-in can be renewed.
 	_schedule(token) {
-		if (!this._load()?.renewal) {
+		if (!this._renewable(this._load())) {
 			this._unschedule();
 			return;
 		}
@@ -297,15 +318,51 @@ class ServerTokenAuthService extends BaseAuthService {
 		LibraryClientUtility.$navRouter.push('/');
 	}
 
-	// Where the sign-in is kept between visits; the app's name keeps it apart.
+	// Where the sign-in is kept between visits: the auth backend's storageKey, or else one made from
+	// its baseUrl, so apps served from one origin keep their sign-ins apart.
 	_storageKey() {
-		return 'thzero.auth';
+		const backend = this._config?.getBackend(null, this._backendKey());
+		if (!backend)
+			return LEGACY_STORAGE_KEY;
+		if (backend.storageKey)
+			return String(backend.storageKey);
+		let baseUrl = String(backend.baseUrl ?? '');
+		try {
+			baseUrl = new URL(baseUrl, window.location.origin).href;
+		}
+		catch {
+			// Not a url this page can resolve; the text still tells the auth servers apart.
+		}
+		return `${LEGACY_STORAGE_KEY}@${baseUrl}`;
+	}
+
+	// Takes the sign-in another tab saved: a token other than this tab's that still works. Answers
+	// whether it did.
+	async _takeNewer(correlationId) {
+		const saved = this._load();
+		if (!saved?.token || (saved.token === this.token) || this._expired(saved.token))
+			return false;
+		await this._apply(correlationId, saved.token, saved.user);
+		this._schedule(saved.token);
+		return true;
 	}
 
 	_unschedule() {
 		if (this._timer) {
 			clearTimeout(this._timer);
 			this._timer = null;
+		}
+	}
+
+	// Waits a few seconds for another tab's sign-in (_takeNewer). Answers whether one came.
+	async _waitForNewer(correlationId) {
+		const until = Date.now() + this._raceWaitMs;
+		for (;;) {
+			if (await this._takeNewer(correlationId))
+				return true;
+			if (Date.now() >= until)
+				return false;
+			await new Promise((resolve) => setTimeout(resolve, RACE_STEP_MS));
 		}
 	}
 

@@ -35,6 +35,8 @@ const globals = {
 	sessionStorage: 'readonly',
 	HTMLElement: 'readonly',
 	fetch: 'readonly',
+	AbortController: 'readonly',
+	AbortSignal: 'readonly',
 	crypto: 'readonly',
 	URL: 'readonly',
 	TextEncoder: 'readonly',

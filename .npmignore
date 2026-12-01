@@ -15,3 +15,4 @@ test
 vitest.config.js
 eslint.config.mjs
 coverage
+.vscode
