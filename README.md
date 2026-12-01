@@ -6,7 +6,7 @@
 Browser sign-in through outside providers for [@thzero/library_client](https://github.com/thzero/library_client) apps, proved to the app's own auth server, which answers with its own token.
 
 - **Google**, through Firebase Auth: a popup, by [@thzero/library_client_firebase](https://github.com/thzero/library_client_firebase)'s `FirebaseProofService`.
-- **Steam**, through OpenID 2.0: a trip to Steam's sign-in page and back to a return page in the app.
+- **Steam**, through OpenID 2.0: a trip to Steam's sign-in page and back to a return page in the app, with a `state` (added to the return address) the return page checks.
 - **Discord**, through OAuth2: a trip to Discord's authorize page and back, with a `state` the return page checks.
 
 The auth server checks each proof; [@thzero/library_server_auth_providers](https://github.com/thzero/library_server_auth_providers) has the checks. The same proofs link another sign-in to the signed-in account, and merge two accounts once the player confirms.
@@ -14,7 +14,7 @@ The auth server checks each proof; [@thzero/library_server_auth_providers](https
 | Service | What it does |
 | --- | --- |
 | `service/index.js` (`AuthProvidersService`) | Starts a sign-in or a link, reads what a provider sent back (`takeReturn`), posts the proof to the auth server, and keeps the sign-in it answers with. |
-| `service/auth.js` (`ServerTokenAuthService`) | The session: the auth server's token, in the store (the REST services send it from there) and in `localStorage`, renewed with the auth server's renewal key so the player stays signed in. Inject it as the app's auth service. |
+| `service/auth.js` (`ServerTokenAuthService`) | The session: the auth server's token, in the store (the REST services send it from there) and in `localStorage`, renewed with the auth server's renewal cookie so the player stays signed in. Inject it as the app's auth service. |
 
 ## Requirements
 
@@ -39,11 +39,10 @@ class AppAuthProvidersService extends AuthProvidersService {
 }
 
 class AppAuthService extends ServerTokenAuthService {
-	_storageKey() {
-		return 'my-app.auth';
-	}
 }
 ```
+
+The sign-in is kept in `localStorage` under the `auth` backend's `storageKey` in the config, or, without one, under `thzero.auth@<the backend's baseUrl>`, so apps served from one origin keep their sign-ins apart. A sign-in kept under `thzero.auth`, the key every app shared before, is moved to the app's key on the first visit after upgrading. Overriding `_storageKey` still works.
 
 ```js
 import FirebaseProofService from '@thzero/library_client_firebase/service/proof';
@@ -74,7 +73,11 @@ Then:
 
 ### Staying signed in
 
-When the auth server answers a sign-in with a renewal key (`renewal`, [@thzero/library_server_auth_providers](https://github.com/thzero/library_server_auth_providers)' `RenewalsService`), `ServerTokenAuthService` keeps it beside the token and renews five minutes before the token expires, or on a later visit after it has (`users/renew`). It finds `AuthProvidersService` under `SERVICE_AUTH_PROVIDERS` for that. Each key works once, so open tabs share the newest through `localStorage`: one tab's renewal, sign-in or sign-out reaches the others. Tabs renew one at a time (a Web Lock, where the browser has them), and a tab whose key is refused because another tab just used it waits a few seconds for that tab's new sign-in and takes it, rather than signing out and erasing it for every tab. When the server can't be reached, or fails (anything but a 401 or 403), the sign-in and its key are kept, even past the token's expiry, and the renewal is tried again every minute; only a refused key signs the player out. The renewal is also tried when the page becomes visible again or the network comes back, if the token is within five minutes of expiring, since a timer can fire late or not at all while the computer sleeps. Signing out deletes the key on the server (`users/signOut`). Without a key the sign-in lasts until the token expires.
+The auth server ([@thzero/library_server_auth_providers](https://github.com/thzero/library_server_auth_providers)' `RenewalsService` and `RenewalCookie`) sets the renewal key as an HttpOnly cookie with a sign-in, and answers `renewalExpiresAt` beside the token. The page never sees the key and never stores it: `ServerTokenAuthService` notes only that the sign-in can be renewed, and renews five minutes before the token expires, or on a later visit after it has (`users/renewal`), the browser sending the cookie. It finds `AuthProvidersService` under `SERVICE_AUTH_PROVIDERS` for that. Every post to the auth server is made with `credentials: 'include'`, so an auth server on another origin (a dev server on another port) can set and read the cookie; its CORS must allow the page's origin with credentials.
+
+Each key works once. The cookie is the browser's, so every tab sends the newest, and tabs share the new token through `localStorage`: one tab's renewal, sign-in or sign-out reaches the others. Tabs renew one at a time (a Web Lock, where the browser has them), and a tab whose renewal is refused because another tab just renewed waits a few seconds for that tab's new sign-in and takes it, rather than signing out and erasing it for every tab. When the server can't be reached, or fails (anything but a 401 or 403), the sign-in is kept, even past the token's expiry, and the renewal is tried again every minute; the server answers a retry whose first answer was lost. Only a refused key signs the player out. The renewal is also tried when the page becomes visible again or the network comes back, if the token is within five minutes of expiring, since a timer can fire late or not at all while the computer sleeps. Signing out deletes the key and its cookie on the server (`users/renewal/signOut`). Without a renewal cookie the sign-in lasts until the token expires.
+
+A renewal key an earlier version kept in `localStorage` is taken out of storage on the first visit after upgrading, and traded for a cookie at once (posted once, in the body).
 
 ## Configuration
 
@@ -88,9 +91,15 @@ The providers read the app config's `external` section; a provider is offered on
 }
 ```
 
-The auth server is the `backend` entry keyed `auth` (`_backendKey`), with its `baseUrl` and `apiKey`. Its routes default to the ones `_paths` lists (`users/steam/verify`, `users/link`, ...); override `_paths` for others.
+The auth server is the `backend` entry keyed `auth` (`_backendKey`), with its `baseUrl`, `apiKey`, and optionally `storageKey`, where the sign-in is kept in `localStorage`. Its routes default to the ones `_paths` lists (`users/steam/verify`, `users/link`, `users/renewal`, ...); override `_paths` for others.
 
-The auth server's own config must match: Steam's `steam.returnUrl` and Discord's `discord.redirectUrl` are the full addresses of the same return pages.
+```json
+"backend": [
+	{ "key": "auth", "baseUrl": "https://auth.example.com/api/v1/", "apiKey": "...", "storageKey": "my-app.auth" }
+]
+```
+
+The auth server's own config must match: Steam's `steam.returnUrl` (without the `state` the client adds) and Discord's `discord.redirectUrl` are the full addresses of the same return pages.
 
 ## Tests
 

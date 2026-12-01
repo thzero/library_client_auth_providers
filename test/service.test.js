@@ -25,7 +25,7 @@ beforeEach(() => {
 	posted = [];
 	answer = { status: 200, body: { success: true, results: { token: 't', user: { id: 'u' } } } };
 	globalThis.fetch = vi.fn(async (url, options) => {
-		posted.push({ url, headers: options.headers, body: JSON.parse(options.body) });
+		posted.push({ url, headers: options.headers, credentials: options.credentials, body: JSON.parse(options.body) });
 		return { ok: answer.status === 200, status: answer.status, json: async () => answer.body };
 	});
 
@@ -106,16 +106,32 @@ describe('Steam', () => {
 		expect((await service.start('c', 'steam')).success).toBe(true);
 		const url = assigned[0];
 		expect(url.origin + url.pathname).toBe('https://steamcommunity.com/openid/login');
-		expect(url.searchParams.get('openid.return_to')).toBe('https://example.com/auth/steam');
+		expect(url.searchParams.get('openid.return_to')).toMatch(/^https:\/\/example\.com\/auth\/steam\?state=[0-9a-f]{32}$/);
 		expect(url.searchParams.get('openid.realm')).toBe('https://example.com');
 	});
 
 	it('reads back an answer, and whether the trip was a link', () => {
 		service.startLink('c', 'steam');
-		const answered = service.takeReturn('steam', { 'openid.mode': 'id_res', 'openid.sig': 's', other: 'x' });
+		const state = new URL(assigned[0].searchParams.get('openid.return_to')).searchParams.get('state');
+		const answered = service.takeReturn('steam', { 'openid.mode': 'id_res', 'openid.sig': 's', other: 'x', state });
 		expect(answered).toEqual({ intent: 'link', proof: { type: 'steam', params: { 'openid.mode': 'id_res', 'openid.sig': 's' } }, cancelled: false });
 		// The trip is read once.
-		expect(service.takeReturn('steam', { 'openid.mode': 'id_res' }).intent).toBe('signIn');
+		expect(service.takeReturn('steam', { 'openid.mode': 'id_res', state }).intent).toBe('signIn');
+	});
+
+	it('refuses an answer with another state, without one, or with no trip', () => {
+		service.start('c', 'steam');
+		expect(service.takeReturn('steam', { 'openid.mode': 'id_res', state: 'forged' }).proof).toBeNull();
+		service.start('c', 'steam');
+		expect(service.takeReturn('steam', { 'openid.mode': 'id_res' }).proof).toBeNull();
+		const state = new URL(assigned[1].searchParams.get('openid.return_to')).searchParams.get('state');
+		expect(service.takeReturn('steam', { 'openid.mode': 'id_res', state }).proof).toBeNull();
+	});
+
+	it('does not leave for Steam when storage is blocked', async () => {
+		sessionStorage.setItem = () => { throw new Error('blocked'); };
+		expect((await service.start('c', 'steam')).success).toBe(false);
+		expect(assigned).toHaveLength(0);
 	});
 
 	it('treats an answer without id_res as cancelled', () => {
@@ -162,18 +178,29 @@ describe('The auth server', () => {
 		expect(serviceAuth.signedIn).toHaveBeenCalledWith('c', 't', { id: 'u' }, null);
 	});
 
-	it('keeps the renewal key the sign-in came with', async () => {
-		answer.body.results.renewal = 'key';
+	it('tells the auth service when the sign-in came with a renewal cookie', async () => {
+		answer.body.results.renewalExpiresAt = 1234;
 		await service.signInWith('c', { type: 'discord', code: 'code' });
-		expect(serviceAuth.signedIn).toHaveBeenCalledWith('c', 't', { id: 'u' }, 'key');
+		expect(serviceAuth.signedIn).toHaveBeenCalledWith('c', 't', { id: 'u' }, 1234);
 	});
 
-	it('renews and revokes a key, without the session token', async () => {
-		expect((await service.renew('c', 'key')).results.token).toBe('t');
-		await service.revoke('c', 'key');
-		expect(posted.map(post => post.url)).toEqual([ 'https://auth.example.com/api/v1/users/renew', 'https://auth.example.com/api/v1/users/signOut' ]);
-		expect(posted.map(post => post.body)).toEqual([ { renewal: 'key' }, { renewal: 'key' } ]);
+	it('sends the browser\'s cookies with every post, so the auth server can set and read the renewal cookie', async () => {
+		await service.signInWith('c', { type: 'discord', code: 'code' });
+		expect(posted[0].credentials).toBe('include');
+	});
+
+	it('renews and revokes with the cookie, without the session token or a key in the body', async () => {
+		expect((await service.renew('c')).results.token).toBe('t');
+		await service.revoke('c');
+		expect(posted.map(post => post.url)).toEqual([ 'https://auth.example.com/api/v1/users/renewal', 'https://auth.example.com/api/v1/users/renewal/signOut' ]);
+		expect(posted.map(post => post.body)).toEqual([ {}, {} ]);
+		expect(posted.map(post => post.credentials)).toEqual([ 'include', 'include' ]);
 		expect(posted[0].headers.Authorization).toBeUndefined();
+	});
+
+	it('posts a key kept by an earlier version once, to trade it for the cookie', async () => {
+		await service.renew('c', 'key');
+		expect(posted[0].body).toEqual({ renewal: 'key' });
 	});
 
 	it('marks a renewal that could not reach the server', async () => {
@@ -186,6 +213,42 @@ describe('The auth server', () => {
 		expect((await service.renew('c', 'key')).unreachable).toBe(true);
 		globalThis.fetch = vi.fn(async () => ({ ok: false, status: 500, json: async () => ({ success: false, message: 'db' }) }));
 		expect((await service.renew('c', 'key')).unreachable).toBe(true);
+	});
+
+	it('gives up on a server that does not answer, as out of reach', async () => {
+		const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort());
+		globalThis.fetch = vi.fn(async (url, options) => {
+			if (options.signal.aborted)
+				throw options.signal.reason;
+			return { ok: true, status: 200, json: async () => answer.body };
+		});
+		try {
+			const response = await service.renew('c', 'key');
+			expect(timeout).toHaveBeenCalledWith(30000);
+			expect(response.unreachable).toBe(true);
+		}
+		finally {
+			timeout.mockRestore();
+		}
+	});
+
+	it('treats an answer cut off by the timeout as out of reach', async () => {
+		const controller = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => controller.signal);
+		globalThis.fetch = vi.fn(async () => ({
+			ok: true,
+			status: 200,
+			json: async () => {
+				controller.abort();
+				throw new Error('aborted');
+			}
+		}));
+		try {
+			expect((await service.renew('c', 'key')).unreachable).toBe(true);
+		}
+		finally {
+			timeout.mockRestore();
+		}
 	});
 
 	it('refuses a missing proof without asking the server', async () => {
