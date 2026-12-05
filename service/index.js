@@ -10,7 +10,10 @@ const OPENID_SELECT = 'http://specs.openid.net/auth/2.0/identifier_select';
 const POST_TIMEOUT_MS = 30000;
 const STEAM_LOGIN = 'https://steamcommunity.com/openid/login';
 
+const FAILED = 'The sign-in server couldn\'t finish the request. Try again later.';
 const MISMATCH = 'The sign-in answer is missing, or isn\'t the one this browser asked for.';
+const REFUSED = 'The sign-in server refused the request. Try signing in again.';
+const UNREACHABLE = 'Couldn\'t reach the sign-in server. Try again later.';
 
 // Sign-in through outside providers, proved to the app's own auth server, which answers with its
 // own token: Google through Firebase Auth (a popup, by @thzero/library_client_firebase's
@@ -95,19 +98,26 @@ class AuthProvidersService extends Service {
 				return { intent, proof: null, cancelled: true };
 			if ((trip?.provider !== 'discord') || !trip.state || (query.state !== trip.state))
 				return { intent, proof: null, cancelled: false };
-			return { intent, proof: { type: 'discord', code: String(query.code) }, cancelled: false };
+			const proof = { type: 'discord', code: String(query.code) };
+			if (trip.codeVerifier)
+				proof.codeVerifier = trip.codeVerifier;
+			return { intent, proof, cancelled: false };
 		}
 
 		return { intent, proof: null, cancelled: false };
 	}
 
-	// Signs in with a provider's proof ({ type: 'steam', params } or { type: 'discord', code }):
-	// the auth server checks it and answers the sign-in, which is kept.
+	// Signs in with a provider's proof ({ type: 'steam', params } or { type: 'discord', code,
+	// codeVerifier }): the auth server checks it and answers the sign-in, which is kept.
 	async signInWith(correlationId, proof) {
 		if (proof?.type === 'steam')
 			return await this._signInWith(correlationId, 'signInWith', this._paths().steam, { params: proof.params });
-		if (proof?.type === 'discord')
-			return await this._signInWith(correlationId, 'signInWith', this._paths().discord, { code: proof.code });
+		if (proof?.type === 'discord') {
+			const body = { code: proof.code };
+			if (proof.codeVerifier)
+				body.codeVerifier = proof.codeVerifier;
+			return await this._signInWith(correlationId, 'signInWith', this._paths().discord, body);
+		}
 		return this._error('AuthProvidersService', 'signInWith', MISMATCH, null, null, null, correlationId);
 	}
 
@@ -202,10 +212,10 @@ class AuthProvidersService extends Service {
 	}
 
 	// Posts to the auth server ([signedIn]: with the session's token) and answers its results.
-	// Straight through fetch, not the REST service, so the reason the server refused with always
-	// reaches the player. With the browser's cookies, so a sign-in's answer can set the renewal
-	// cookie and a renewal can send it, also to an auth server on another origin (one whose CORS
-	// allows this page's origin with credentials).
+	// Straight through fetch, not the REST service, so a refusal and a failure stay apart. The
+	// player gets a general message; the server's own reason goes to the log. With the browser's
+	// cookies, so a sign-in's answer can set the renewal cookie and a renewal can send it, also to
+	// an auth server on another origin (one whose CORS allows this page's origin with credentials).
 	async _post(correlationId, method, url, body, signedIn) {
 		const config = this._config.getBackend(correlationId, this._backendKey());
 		if (!config?.baseUrl)
@@ -248,20 +258,21 @@ class AuthProvidersService extends Service {
 				return this._unreachable(correlationId, method, config, err);
 		}
 		if (!response.ok || !answer?.success) {
-			const reason = answer?.message ?? (response.status === 401 ? 'The sign-in server refused the request (check the API key, or sign in again).' : `The sign-in server answered ${response.status}.`);
-			const failed = this._error('AuthProvidersService', method, reason, null, null, null, correlationId);
+			this._logger.warn('AuthProvidersService', method, `The sign-in server at ${config.baseUrl} answered ${response.status} to ${url}: ${answer?.message ?? '(no message)'}`, null, correlationId);
 			// Only a 401 or 403 is the server refusing; anything else (a 5xx while it restarts, a
 			// proxy's 502) is it failing, and worth trying again like one out of reach.
-			if (!response.ok && (response.status !== 401) && (response.status !== 403))
+			const failing = !response.ok && (response.status !== 401) && (response.status !== 403);
+			const failed = this._error('AuthProvidersService', method, failing ? FAILED : REFUSED, null, null, null, correlationId);
+			if (failing)
 				failed.unreachable = true;
 			return failed;
 		}
 		return this._successResponse(answer.results, correlationId);
 	}
 
-	_saveTrip(provider, intent, state) {
+	_saveTrip(provider, intent, state, codeVerifier) {
 		try {
-			sessionStorage.setItem(this._tripKey(), JSON.stringify({ provider, intent, state }));
+			sessionStorage.setItem(this._tripKey(), JSON.stringify({ provider, intent, state, codeVerifier }));
 			return true;
 		}
 		catch {
@@ -285,16 +296,18 @@ class AuthProvidersService extends Service {
 
 	// Sends the player to Discord's authorize page (the identify scope: their user id and name), to
 	// sign in or to link ([intent]). Discord returns them to returnUrl, the app's return page, with
-	// a code the auth server exchanges using the application's secret, and the state sent here,
-	// which the return page checks (takeReturn).
-	_startDiscord(correlationId, intent) {
+	// a code the auth server exchanges using the application's secret and the PKCE code verifier
+	// kept with the trip, and the state sent here, which the return page checks (takeReturn).
+	async _startDiscord(correlationId, intent) {
 		const discord = this._external().discord;
 		if (!discord?.clientId || !discord?.returnUrl)
 			return this._error('AuthProvidersService', '_startDiscord', 'No external.discord clientId and returnUrl in the config.', null, null, null, correlationId);
 		const returnUrl = new URL(discord.returnUrl, window.location.origin).toString();
 
 		const state = this._state();
-		if (!this._saveTrip('discord', intent, state))
+		const codeVerifier = this._codeVerifier();
+		const codeChallenge = await this._codeChallenge(codeVerifier);
+		if (!this._saveTrip('discord', intent, state, codeVerifier))
 			return this._error('AuthProvidersService', '_startDiscord', 'This browser won\'t keep the sign-in while Discord asks you (storage is blocked).', null, null, null, correlationId);
 
 		const url = new URL(DISCORD_AUTHORIZE);
@@ -303,6 +316,8 @@ class AuthProvidersService extends Service {
 		url.searchParams.set('redirect_uri', returnUrl);
 		url.searchParams.set('scope', 'identify');
 		url.searchParams.set('state', state);
+		url.searchParams.set('code_challenge', codeChallenge);
+		url.searchParams.set('code_challenge_method', 'S256');
 		window.location.assign(url.toString());
 		return this._success(correlationId);
 	}
@@ -334,6 +349,18 @@ class AuthProvidersService extends Service {
 		return this._success(correlationId);
 	}
 
+	_base64Url(bytes) {
+		return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+	}
+
+	async _codeChallenge(codeVerifier) {
+		return this._base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier))));
+	}
+
+	_codeVerifier() {
+		return this._base64Url(crypto.getRandomValues(new Uint8Array(32)));
+	}
+
 	_state() {
 		return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 	}
@@ -348,7 +375,8 @@ class AuthProvidersService extends Service {
 	}
 
 	_unreachable(correlationId, method, config, err) {
-		const unreachable = this._error('AuthProvidersService', method, `Couldn't reach the sign-in server at ${config.baseUrl}.`, err, null, null, correlationId);
+		this._logger.warn('AuthProvidersService', method, `Couldn't reach the sign-in server at ${config.baseUrl}.`, null, correlationId);
+		const unreachable = this._error('AuthProvidersService', method, UNREACHABLE, err, null, null, correlationId);
 		unreachable.unreachable = true;
 		return unreachable;
 	}
