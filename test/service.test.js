@@ -140,8 +140,8 @@ describe('Steam', () => {
 });
 
 describe('Discord', () => {
-	it('sends the player to Discord with a state it keeps', () => {
-		service.start('c', 'discord');
+	it('sends the player to Discord with a state it keeps', async () => {
+		await service.start('c', 'discord');
 		const url = assigned[0];
 		expect(url.origin + url.pathname).toBe('https://discord.com/oauth2/authorize');
 		expect(url.searchParams.get('client_id')).toBe(external.discord.clientId);
@@ -150,20 +150,52 @@ describe('Discord', () => {
 		expect(url.searchParams.get('state')).toMatch(/^[0-9a-f]{32}$/);
 	});
 
-	it('accepts a code with the state it sent', () => {
-		service.start('c', 'discord');
-		const state = assigned[0].searchParams.get('state');
-		expect(service.takeReturn('discord', { code: 'code', state }).proof).toEqual({ type: 'discord', code: 'code' });
+	it('sends an S256 code challenge for the code verifier it keeps with the trip', async () => {
+		await service.startLink('c', 'discord');
+		const url = assigned[0];
+		expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+		const { codeVerifier } = service.takeReturn('discord', { code: 'code', state: url.searchParams.get('state') }).proof;
+		expect(codeVerifier).toMatch(/^[A-Za-z0-9_-]{43,128}$/);
+		const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier)));
+		const challenge = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+		expect(url.searchParams.get('code_challenge')).toBe(challenge);
 	});
 
-	it('refuses a code with another state, and one with no trip', () => {
-		service.start('c', 'discord');
+	it('makes a new code verifier for every trip', async () => {
+		await service.start('c', 'discord');
+		await service.start('c', 'discord');
+		expect(assigned[0].searchParams.get('code_challenge')).not.toBe(assigned[1].searchParams.get('code_challenge'));
+	});
+
+	it('accepts a code with the state it sent, with the code verifier of the trip', async () => {
+		await service.start('c', 'discord');
+		const state = assigned[0].searchParams.get('state');
+		const { codeVerifier } = JSON.parse(sessionStorage.getItem('thzero.signInTrip'));
+		expect(codeVerifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		expect(service.takeReturn('discord', { code: 'code', state }).proof).toEqual({ type: 'discord', code: 'code', codeVerifier });
+	});
+
+	it('accepts a code from a trip saved without a code verifier', () => {
+		sessionStorage.setItem('thzero.signInTrip', JSON.stringify({ provider: 'discord', intent: 'signIn', state: 'old' }));
+		expect(service.takeReturn('discord', { code: 'code', state: 'old' }).proof).toEqual({ type: 'discord', code: 'code' });
+	});
+
+	it('refuses a code with another state, and one with no trip', async () => {
+		await service.start('c', 'discord');
 		expect(service.takeReturn('discord', { code: 'code', state: 'forged' }).proof).toBeNull();
 		expect(service.takeReturn('discord', { code: 'code', state: 'any' }).proof).toBeNull();
 	});
 
 	it('treats a declined authorize as cancelled', () => {
 		expect(service.takeReturn('discord', { error: 'access_denied' }).cancelled).toBe(true);
+	});
+
+	it('posts the code verifier with the code to sign in and to link', async () => {
+		await service.signInWith('c', { type: 'discord', code: 'code', codeVerifier: 'verifier' });
+		expect(posted[0].body).toEqual({ code: 'code', codeVerifier: 'verifier' });
+		answer.body = { success: true, results: { status: 'linked' } };
+		await service.link('c', { type: 'discord', code: 'code', codeVerifier: 'verifier' });
+		expect(posted[1].body).toEqual({ type: 'discord', code: 'code', codeVerifier: 'verifier' });
 	});
 });
 
@@ -270,14 +302,27 @@ describe('The auth server', () => {
 		expect((await service.link('c', { type: 'steam', params: {} })).message).toBe('Sign in first.');
 	});
 
-	it('keeps the reason the server refused with', async () => {
+	it('tells the player the server refused, and logs the reason the server gave', async () => {
+		const warn = vi.spyOn(service._logger, 'warn');
 		answer = { status: 401, body: { success: false, message: 'Discord did not confirm the sign-in.' } };
-		expect((await service.signInWith('c', { type: 'discord', code: 'code' })).message).toBe('Discord did not confirm the sign-in.');
+		const response = await service.signInWith('c', { type: 'discord', code: 'code' });
+		expect(response.message).toBe('The sign-in server refused the request. Try signing in again.');
+		expect(warn.mock.calls.some((call) => call[2].includes('Discord did not confirm the sign-in.'))).toBe(true);
 	});
 
-	it('says when the server is out of reach', async () => {
+	it('tells the player the server failed, without its message or address', async () => {
+		answer = { status: 500, body: { success: false, message: 'db at mongo://internal' } };
+		const response = await service.signInWith('c', { type: 'discord', code: 'code' });
+		expect(response.message).toBe("The sign-in server couldn't finish the request. Try again later.");
+		expect(response.message).not.toContain('auth.example.com');
+	});
+
+	it('says when the server is out of reach, logging its address but not telling the player', async () => {
+		const warn = vi.spyOn(service._logger, 'warn');
 		globalThis.fetch = vi.fn(async () => { throw new Error('offline'); });
-		expect((await service.signInWith('c', { type: 'discord', code: 'code' })).message).toMatch(/Couldn't reach the sign-in server/);
+		const response = await service.signInWith('c', { type: 'discord', code: 'code' });
+		expect(response.message).toBe("Couldn't reach the sign-in server. Try again later.");
+		expect(warn.mock.calls.some((call) => call[2].includes('https://auth.example.com/api/v1'))).toBe(true);
 	});
 
 	it('uses the app\'s paths and storage prefix', async () => {

@@ -23,7 +23,7 @@ You should get an acknowledgment within 7 days. Once a fix is released the advis
 
 ## Deployment notes
 
-- The signed in user and access token are kept in `localStorage` under `thzero.auth@<auth baseUrl>`, or the `auth` backend's `storageKey` when set. The renewal key is never stored by the page.
+- The signed in user is kept in `localStorage` under `thzero.auth@<auth baseUrl>`, or the `auth` backend's `storageKey` when set, with a note that the sign-in can be renewed. The access token is kept in memory only and shared between the app's tabs over a `BroadcastChannel`. The renewal key is never stored by the page.
 - The renewal key lives in an HttpOnly cookie set by the auth server. Requests to it use `credentials: 'include'`, so the page and the auth server must be same-site, and the server's CORS must list the page's origin.
 - Any script running on the origin can use the session. Serve the app with a strict Content Security Policy and do not host untrusted content on the same origin.
 - Each renewal key works once and is replaced on every renewal. Signing out deletes it on the auth server and clears the cookie.

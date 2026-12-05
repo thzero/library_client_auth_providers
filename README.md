@@ -7,14 +7,14 @@ Browser sign-in through outside providers for [@thzero/library_client](https://g
 
 - **Google**, through Firebase Auth: a popup, by [@thzero/library_client_firebase](https://github.com/thzero/library_client_firebase)'s `FirebaseProofService`.
 - **Steam**, through OpenID 2.0: a trip to Steam's sign-in page and back to a return page in the app, with a `state` (added to the return address) the return page checks.
-- **Discord**, through OAuth2: a trip to Discord's authorize page and back, with a `state` the return page checks.
+- **Discord**, through OAuth2: a trip to Discord's authorize page and back, with a `state` the return page checks and a PKCE (S256) code challenge. The proof carries the code verifier, which the auth server sends to Discord with the code; it needs @thzero/library_server_auth_providers with PKCE.
 
 The auth server checks each proof; [@thzero/library_server_auth_providers](https://github.com/thzero/library_server_auth_providers) has the checks. The same proofs link another sign-in to the signed-in account, and merge two accounts once the player confirms.
 
 | Service | What it does |
 | --- | --- |
 | `service/index.js` (`AuthProvidersService`) | Starts a sign-in or a link, reads what a provider sent back (`takeReturn`), posts the proof to the auth server, and keeps the sign-in it answers with. |
-| `service/auth.js` (`ServerTokenAuthService`) | The session: the auth server's token, in the store (the REST services send it from there) and in `localStorage`, renewed with the auth server's renewal cookie so the player stays signed in. Inject it as the app's auth service. |
+| `service/auth.js` (`ServerTokenAuthService`) | The session: the auth server's token, in memory in the store (the REST services send it from there), and the user in `localStorage`, renewed with the auth server's renewal cookie so the player stays signed in. Inject it as the app's auth service. |
 
 ## Requirements
 
@@ -75,9 +75,9 @@ Then:
 
 The auth server ([@thzero/library_server_auth_providers](https://github.com/thzero/library_server_auth_providers)' `RenewalsService` and `RenewalCookie`) sets the renewal key as an HttpOnly cookie with a sign-in, and answers `renewalExpiresAt` beside the token. The page never sees the key and never stores it: `ServerTokenAuthService` notes only that the sign-in can be renewed, and renews five minutes before the token expires, or on a later visit after it has (`users/renewal`), the browser sending the cookie. It finds `AuthProvidersService` under `SERVICE_AUTH_PROVIDERS` for that. Every post to the auth server is made with `credentials: 'include'`, so an auth server on another origin (a dev server on another port) can set and read the cookie; its CORS must allow the page's origin with credentials.
 
-Each key works once. The cookie is the browser's, so every tab sends the newest, and tabs share the new token through `localStorage`: one tab's renewal, sign-in or sign-out reaches the others. Tabs renew one at a time (a Web Lock, where the browser has them), and a tab whose renewal is refused because another tab just renewed waits a few seconds for that tab's new sign-in and takes it, rather than signing out and erasing it for every tab. When the server can't be reached, or fails (anything but a 401 or 403), the sign-in is kept, even past the token's expiry, and the renewal is tried again every minute; the server answers a retry whose first answer was lost. Only a refused key signs the player out. The renewal is also tried when the page becomes visible again or the network comes back, if the token is within five minutes of expiring, since a timer can fire late or not at all while the computer sleeps. Signing out deletes the key and its cookie on the server (`users/renewal/signOut`). Without a renewal cookie the sign-in lasts until the token expires.
+Each key works once. The cookie is the browser's, so every tab sends the newest, and tabs share the new token through a `BroadcastChannel`: one tab's renewal or sign-in reaches the others, and a sign-out reaches them through `localStorage`. The token is never written to storage; a new tab asks the open tabs for it, and renews when none answers. Tabs renew one at a time (a Web Lock, where the browser has them), and a tab whose renewal is refused because another tab just renewed waits a few seconds for that tab's new sign-in and takes it, rather than signing out and erasing it for every tab. When the server can't be reached, or fails (anything but a 401 or 403), the sign-in is kept, even past the token's expiry, and the renewal is tried again every minute; the server answers a retry whose first answer was lost. Only a refused key signs the player out. The renewal is also tried when the page becomes visible again or the network comes back, if the token is within five minutes of expiring, since a timer can fire late or not at all while the computer sleeps. Signing out deletes the key and its cookie on the server (`users/renewal/signOut`). Without a renewal cookie the sign-in lasts until the token expires, and only while a tab of the app stays open.
 
-A renewal key an earlier version kept in `localStorage` is taken out of storage on the first visit after upgrading, and traded for a cookie at once (posted once, in the body).
+A renewal key an earlier version kept in `localStorage` is taken out of storage on the first visit after upgrading, and traded for a cookie at once (posted once, in the body). A token an earlier version kept there is taken out too, and used for that visit while it lasts.
 
 ## Configuration
 
