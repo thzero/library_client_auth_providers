@@ -59,6 +59,8 @@ class ServerTokenAuthService extends BaseAuthService {
 		this._channel = null;
 		this._answered = null;
 		this._latest = null;
+		// The token a server refused (a 401): taken as expired whatever its exp says (_expired).
+		this._refused = null;
 	}
 
 	async init(injector) {
@@ -100,8 +102,20 @@ class ServerTokenAuthService extends BaseAuthService {
 		return !!token && !this._expired(token);
 	}
 
-	// Renews an expired token when it can, and signs out when it can't.
+	// The signed-in user, or null: RestCommunicationService refreshes after a 401 only for one.
+	async getExternalUser() {
+		if (!this.token && !this._showingSaved)
+			return null;
+		return this._latest?.user ?? this._load()?.user ?? null;
+	}
+
+	// Renews an expired token when it can, and signs out when it can't. [forceRefresh]: a server
+	// refused the token (a 401), so it's expired whatever its exp says; without that a refused token
+	// whose exp hadn't passed was kept, and every request went on being refused. When the auth
+	// server can't be reached the sign-in's kept and the renewal tried again, as for any expired one.
 	async refreshToken(correlationId, user, forceRefresh) {
+		if (forceRefresh && this.token)
+			this._refused = this.token;
 		if (!this.token || !this._expired(this.token))
 			return;
 		if (await this._renew(correlationId))
@@ -204,7 +218,7 @@ class ServerTokenAuthService extends BaseAuthService {
 	}
 
 	_expired(token) {
-		return this._expiresAt(token) <= Date.now();
+		return (!!token && (token === this._refused)) || (this._expiresAt(token) <= Date.now());
 	}
 
 	_load() {
