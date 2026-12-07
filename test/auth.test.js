@@ -375,6 +375,42 @@ describe('ServerTokenAuthService renewal', () => {
 		expect(user.resetUser).toHaveBeenCalled();
 	});
 
+	it('renews a token a server refused, though its exp has not passed', async () => {
+		hold(token({ userId: 'u', exp: now() + 3600 }));
+		await service.refreshToken('c', { id: 'u' }, true);
+		expect(providers.renew).toHaveBeenCalled();
+		expect(user.token).toBe(renewed);
+		expect(user.resetUser).not.toHaveBeenCalled();
+	});
+
+	it('signs out when a refused token cannot be renewed, though its exp has not passed', async () => {
+		providers.renew = vi.fn(async () => ({ success: false }));
+		hold(token({ userId: 'u', exp: now() + 3600 }));
+		await service.refreshToken('c', { id: 'u' }, true);
+		expect(user.resetUser).toHaveBeenCalled();
+		expect(LibraryClientUtility.$navRouter.push).toHaveBeenCalledWith('/');
+	});
+
+	it('keeps the sign-in when a refused token cannot be renewed because the server is out of reach', async () => {
+		vi.useFakeTimers();
+		providers.renew = vi.fn(async () => ({ success: false, unreachable: true }));
+		hold(token({ userId: 'u', exp: now() + 3600 }));
+		await service.refreshToken('c', { id: 'u' }, true);
+		expect(user.resetUser).not.toHaveBeenCalled();
+	});
+
+	it('does not renew a token that has not expired unless forced', async () => {
+		hold(token({ userId: 'u', exp: now() + 3600 }));
+		await service.refreshToken('c');
+		expect(providers.renew).not.toHaveBeenCalled();
+	});
+
+	it('answers the signed-in user for a refresh after a 401, and none when signed out', async () => {
+		expect(await service.getExternalUser()).toBeNull();
+		hold(token({ userId: 'u', exp: now() + 3600 }));
+		expect(await service.getExternalUser()).toEqual({ id: 'u' });
+	});
+
 	it('deletes the key and its cookie on sign-out', async () => {
 		await service.signedIn('c', token({ exp: now() + 3600 }), { id: 'u' }, renewalExpiresAt);
 		await service.signOut('c');
