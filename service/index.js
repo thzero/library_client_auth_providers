@@ -162,12 +162,11 @@ class AuthProvidersService extends Service {
 	}
 
 	// Trades the renewal key, an HttpOnly cookie the browser sends and the page never sees, for a
-	// new sign-in: { token, user, renewalExpiresAt }, and a new cookie. [renewal] is only for a key
-	// kept in localStorage before the cookie, posted once to trade it for one. The answer is marked
+	// new sign-in: { token, user, renewalExpiresAt }, and a new cookie. The answer is marked
 	// unreachable when the auth server couldn't be reached or failed rather than refused
 	// (ServerTokenAuthService keeps the sign-in and tries again then).
-	async renew(correlationId, renewal = null) {
-		return await this._post(correlationId, 'renew', this._paths().renew, renewal ? { renewal } : {});
+	async renew(correlationId) {
+		return await this._post(correlationId, 'renew', this._paths().renew, {});
 	}
 
 	// Deletes the renewal key and its cookie on the auth server, on sign-out.

@@ -19,8 +19,8 @@ const REVOKE_ATTEMPTS = 3;
 const REVOKE_RETRY_MS = 1000;
 // How long a new tab waits for an open tab to share its token before renewing.
 const ASK_WAIT_MS = 200;
-// Where every app kept its sign-in before the storage key was the app's own.
-const LEGACY_STORAGE_KEY = 'thzero.auth';
+// The start of every app's storage key (_storageKey).
+const STORAGE_KEY = 'thzero.auth';
 
 // The browser's session with the app's own auth server. A sign-in (AuthProvidersService: Google,
 // Steam, Discord) proves the player to the auth server, which answers with its own short-lived JWT
@@ -48,7 +48,6 @@ class ServerTokenAuthService extends BaseAuthService {
 		super();
 
 		this._serviceStore = null;
-		this._legacyRenewal = null;
 		this._renewing = null;
 		this._timer = null;
 		this._watching = false;
@@ -73,7 +72,6 @@ class ServerTokenAuthService extends BaseAuthService {
 	// while the key still works.
 	async initialize(correlationId) {
 		this._watch();
-		this._migrate();
 		if (this._revokePending())
 			await this._revoke(correlationId);
 
@@ -84,8 +82,6 @@ class ServerTokenAuthService extends BaseAuthService {
 		if (saved && latest?.token && !this._expired(latest.token)) {
 			await this._apply(correlationId, latest.token, latest.user ?? saved.user);
 			this._schedule(latest.token);
-			if (this._legacyRenewal)
-				await this._renew(correlationId);
 			return;
 		}
 		if (this._renewable(saved) && await this._renew(correlationId))
@@ -132,7 +128,6 @@ class ServerTokenAuthService extends BaseAuthService {
 	// A new sign-in: its token and user, and [renewalExpiresAt] when the auth server set a renewal
 	// cookie with it.
 	async signedIn(correlationId, token, user, renewalExpiresAt = null) {
-		this._legacyRenewal = null;
 		this._setRevokePending(false);
 		this._save({ user, renewable: !!renewalExpiresAt });
 		await this._apply(correlationId, token, user);
@@ -143,7 +138,6 @@ class ServerTokenAuthService extends BaseAuthService {
 	// Answers the revoke's response: when it failed, the key still works on the server, and the
 	// revoke is tried again on the next visit (initialize).
 	async signOut(correlationId) {
-		this._legacyRenewal = null;
 		await this._signOutHere(correlationId);
 		return await this._revoke(correlationId);
 	}
@@ -230,35 +224,6 @@ class ServerTokenAuthService extends BaseAuthService {
 		}
 	}
 
-	// A sign-in kept by an earlier version: moved from the storage key every app shared to this
-	// app's own, and its renewal key and token taken out of storage. The key is kept in memory for
-	// the one renewal that trades it for a cookie, and the token for this visit while it lasts.
-	_migrate() {
-		const key = this._storageKey();
-		try {
-			if ((key !== LEGACY_STORAGE_KEY) && (localStorage.getItem(key) === null)) {
-				const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-				if (legacy !== null) {
-					localStorage.setItem(key, legacy);
-					localStorage.removeItem(LEGACY_STORAGE_KEY);
-				}
-			}
-		}
-		catch {
-			return;
-		}
-
-		const saved = this._load();
-		if (!saved?.renewal && !saved?.token)
-			return;
-		const { renewal, token, ...rest } = saved;
-		if (renewal)
-			this._legacyRenewal = String(renewal);
-		if (token && !this._expired(token))
-			this._latest = { token: String(token), user: rest.user ?? null };
-		this._save(renewal ? { ...rest, renewable: true } : rest);
-	}
-
 	_nearExpiry(token) {
 		return this._expiresAt(token) - Date.now() <= RENEW_BEFORE_MS;
 	}
@@ -303,7 +268,7 @@ class ServerTokenAuthService extends BaseAuthService {
 	}
 
 	_renewable(saved) {
-		return !!(saved?.renewable || saved?.renewal);
+		return !!saved?.renewable;
 	}
 
 	// Trades the renewal cookie for a new token and cookie. Answers whether the player is signed in
@@ -326,7 +291,6 @@ class ServerTokenAuthService extends BaseAuthService {
 		const latest = this._latest;
 		// Another tab renewed since this one last looked: take its sign-in.
 		if (saved && latest?.token && (latest.token !== this.token) && !this._nearExpiry(latest.token)) {
-			this._legacyRenewal = null;
 			await this._apply(correlationId, latest.token, latest.user ?? saved.user);
 			this._schedule(latest.token);
 			return true;
@@ -335,10 +299,9 @@ class ServerTokenAuthService extends BaseAuthService {
 		if (!this._renewable(saved) || !providers)
 			return false;
 
-		const response = await providers.renew(correlationId, this._legacyRenewal);
+		const response = await providers.renew(correlationId);
 		if (response?.success && response.results?.token) {
 			const { token, user } = response.results;
-			this._legacyRenewal = null;
 			this._save({ user, renewable: true });
 			await this._apply(correlationId, token, user);
 			this._share(token, user);
@@ -359,7 +322,6 @@ class ServerTokenAuthService extends BaseAuthService {
 			this._scheduleIn(RETRY_MS);
 			return true;
 		}
-		this._legacyRenewal = null;
 
 		// Refused: another tab may have renewed first, and be about to save the new sign-in.
 		if (await this._waitForNewer(correlationId))
@@ -503,7 +465,7 @@ class ServerTokenAuthService extends BaseAuthService {
 	_storageKey() {
 		const backend = this._config?.getBackend(null, this._backendKey());
 		if (!backend)
-			return LEGACY_STORAGE_KEY;
+			return STORAGE_KEY;
 		if (backend.storageKey)
 			return String(backend.storageKey);
 		let baseUrl = String(backend.baseUrl ?? '');
@@ -513,7 +475,7 @@ class ServerTokenAuthService extends BaseAuthService {
 		catch {
 			// Not a url this page can resolve; the text still tells the auth servers apart.
 		}
-		return `${LEGACY_STORAGE_KEY}@${baseUrl}`;
+		return `${STORAGE_KEY}@${baseUrl}`;
 	}
 
 	// Takes the sign-in another tab shared: a token other than this tab's that still works. Answers

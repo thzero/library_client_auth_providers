@@ -230,21 +230,16 @@ describe('The auth server', () => {
 		expect(posted[0].headers.Authorization).toBeUndefined();
 	});
 
-	it('posts a key kept by an earlier version once, to trade it for the cookie', async () => {
-		await service.renew('c', 'key');
-		expect(posted[0].body).toEqual({ renewal: 'key' });
-	});
-
 	it('marks a renewal that could not reach the server', async () => {
 		globalThis.fetch = vi.fn(async () => { throw new Error('offline'); });
-		expect((await service.renew('c', 'key')).unreachable).toBe(true);
+		expect((await service.renew('c')).unreachable).toBe(true);
 		answer = { status: 401, body: { success: false, message: 'no' } };
 		globalThis.fetch = vi.fn(async () => ({ ok: false, status: 401, json: async () => answer.body }));
-		expect((await service.renew('c', 'key')).unreachable).toBeUndefined();
+		expect((await service.renew('c')).unreachable).toBeUndefined();
 		globalThis.fetch = vi.fn(async () => ({ ok: false, status: 502, json: async () => { throw new Error('not json'); } }));
-		expect((await service.renew('c', 'key')).unreachable).toBe(true);
+		expect((await service.renew('c')).unreachable).toBe(true);
 		globalThis.fetch = vi.fn(async () => ({ ok: false, status: 500, json: async () => ({ success: false, message: 'db' }) }));
-		expect((await service.renew('c', 'key')).unreachable).toBe(true);
+		expect((await service.renew('c')).unreachable).toBe(true);
 	});
 
 	it('gives up on a server that does not answer, as out of reach', async () => {
@@ -255,7 +250,7 @@ describe('The auth server', () => {
 			return { ok: true, status: 200, json: async () => answer.body };
 		});
 		try {
-			const response = await service.renew('c', 'key');
+			const response = await service.renew('c');
 			expect(timeout).toHaveBeenCalledWith(30000);
 			expect(response.unreachable).toBe(true);
 		}
@@ -276,7 +271,7 @@ describe('The auth server', () => {
 			}
 		}));
 		try {
-			expect((await service.renew('c', 'key')).unreachable).toBe(true);
+			expect((await service.renew('c')).unreachable).toBe(true);
 		}
 		finally {
 			timeout.mockRestore();
