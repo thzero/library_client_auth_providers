@@ -55,16 +55,6 @@ describe('ServerTokenAuthService', () => {
 		expect(localStorage.getItem('thzero.auth')).toBeNull();
 	});
 
-	it('takes a token an earlier version kept in storage out of it, using it for this visit', async () => {
-		const jwt = token({ userId: 'u', exp: now() + 3600 });
-		localStorage.setItem('thzero.auth', JSON.stringify({ token: jwt, user: { id: 'u' } }));
-
-		await service.initialize('c');
-
-		expect(user.token).toBe(jwt);
-		expect(JSON.parse(localStorage.getItem('thzero.auth'))).toEqual({ user: { id: 'u' } });
-	});
-
 	it('drops an expired sign-in instead of picking it up', async () => {
 		localStorage.setItem('thzero.auth', JSON.stringify({ token: token({ exp: now() - 10 }), user: { id: 'u' } }));
 		await service.initialize('c');
@@ -156,7 +146,7 @@ describe('ServerTokenAuthService renewal', () => {
 	it('renews an expired sign-in on the next visit, with the cookie', async () => {
 		keep({ token: token({ exp: now() - 10 }), user: { id: 'u' }, renewable: true });
 		await service.initialize('c');
-		expect(providers.renew).toHaveBeenCalledWith('c', null);
+		expect(providers.renew).toHaveBeenCalledWith('c');
 		expect(user.token).toBe(renewed);
 		expect(saved()).toEqual({ user: { id: 'u' }, renewable: true });
 	});
@@ -169,40 +159,6 @@ describe('ServerTokenAuthService renewal', () => {
 		await service._renewOnce('c');
 		expect(user.token).toBe(renewed);
 		expect(JSON.stringify(saved())).not.toMatch(/renewal"|token/);
-	});
-
-	it('trades a key kept in storage by an earlier version for the cookie, once, and drops it from storage on load', async () => {
-		keep({ token: token({ exp: now() - 10 }), user: { id: 'u' }, renewal: 'key1' });
-		const renew = providers.renew;
-		providers.renew = vi.fn(async (correlationId, renewal) => {
-			expect(saved().renewal).toBeUndefined();
-			return renew(correlationId, renewal);
-		});
-		await service.initialize('c');
-		expect(providers.renew).toHaveBeenCalledWith('c', 'key1');
-		expect(user.token).toBe(renewed);
-		expect(saved()).toEqual({ user: { id: 'u' }, renewable: true });
-
-		await service._renewOnce('c');
-		expect(providers.renew).toHaveBeenLastCalledWith('c', null);
-	});
-
-	it('trades a stored key at once even while its token still works', async () => {
-		const current = token({ userId: 'u', exp: now() + 3600 });
-		keep({ token: current, user: { id: 'u' }, renewal: 'key1' });
-		await service.initialize('c');
-		expect(providers.renew).toHaveBeenCalledWith('c', 'key1');
-		expect(user.token).toBe(renewed);
-	});
-
-	it('keeps a still working sign-in when the stored key is refused', async () => {
-		const current = token({ userId: 'u', exp: now() + 3600 });
-		keep({ token: current, user: { id: 'u' }, renewal: 'key1' });
-		providers.renew = vi.fn(async () => ({ success: false }));
-		await service.initialize('c');
-		expect(user.token).toBe(current);
-		expect(user.resetUser).not.toHaveBeenCalled();
-		expect(service._legacyRenewal).toBeNull();
 	});
 
 	it('forgets an expired sign-in whose key is refused', async () => {
@@ -220,7 +176,7 @@ describe('ServerTokenAuthService renewal', () => {
 		await vi.advanceTimersByTimeAsync((55 * 60 * 1000) - 1000);
 		expect(providers.renew).not.toHaveBeenCalled();
 		await vi.advanceTimersByTimeAsync(2000);
-		expect(providers.renew).toHaveBeenCalledWith(expect.anything(), null);
+		expect(providers.renew).toHaveBeenCalledWith(expect.anything());
 		expect(user.token).toBe(renewed);
 		expect(saved().renewable).toBe(true);
 	});
@@ -244,11 +200,10 @@ describe('ServerTokenAuthService renewal', () => {
 		expect(providers.renew).toHaveBeenCalledTimes(2);
 	});
 
-	it('keeps an expired sign-in and a stored key when the server is out of reach, and trades it once it answers', async () => {
+	it('keeps a renewable sign-in when the server is out of reach, and renews once it answers', async () => {
 		vi.useFakeTimers();
 		providers.renew = vi.fn(async () => ({ success: false, unreachable: true }));
-		const expired = token({ userId: 'u', exp: now() - 10 });
-		keep({ token: expired, user: { id: 'u' }, renewal: 'key1' });
+		keep({ user: { id: 'u' }, renewable: true });
 		await service.initialize('c');
 		// the user stays signed in, but the expired token is not sent
 		expect(user.token).toBeNull();
@@ -262,9 +217,8 @@ describe('ServerTokenAuthService renewal', () => {
 
 		providers.renew = vi.fn(async () => ({ success: true, results: { token: renewed, user: { id: 'u' }, renewalExpiresAt } }));
 		await vi.advanceTimersByTimeAsync(60 * 1000);
-		expect(providers.renew).toHaveBeenCalledWith(expect.anything(), 'key1');
+		expect(providers.renew).toHaveBeenCalled();
 		expect(user.token).toBe(renewed);
-		expect(service._legacyRenewal).toBeNull();
 	});
 
 	it('keeps the sign-in when the timer finds the token expired and the server out of reach', async () => {
@@ -542,15 +496,6 @@ describe('ServerTokenAuthService renewal', () => {
 		expect(saved()).toBeNull();
 	});
 
-	it('still applies a saved token that works when the server is out of reach', async () => {
-		providers.renew = vi.fn(async () => ({ success: false, unreachable: true }));
-		const current = token({ userId: 'u', exp: now() + 3600 });
-		keep({ token: current, user: { id: 'u' }, renewal: 'key1' });
-
-		await service.initialize('c');
-
-		expect(user.token).toBe(current);
-	});
 });
 
 describe('ServerTokenAuthService sign-out revoke', () => {
@@ -654,26 +599,6 @@ describe('ServerTokenAuthService storage key', () => {
 		service._injector = { getService: (key) => (key === Constants.InjectorKeys.SERVICE_AUTH_PROVIDERS ? { _backendKey: () => 'login' } : null) };
 		expect(service._storageKey()).toBe('login.auth');
 		delete backends.login;
-	});
-
-	it('picks up a sign-in kept under the old shared key, once', async () => {
-		backends.auth = { key: 'auth', storageKey: 'my-app.auth' };
-		const jwt = token({ userId: 'u', exp: now() + 3600 });
-		localStorage.setItem('thzero.auth', JSON.stringify({ token: jwt, user: { id: 'u' } }));
-		await service.initialize('c');
-		expect(user.token).toBe(jwt);
-		expect(localStorage.getItem('thzero.auth')).toBeNull();
-		expect(JSON.parse(localStorage.getItem('my-app.auth'))).toEqual({ user: { id: 'u' } });
-	});
-
-	it('leaves the old shared key alone when the app already has its own sign-in', async () => {
-		backends.auth = { key: 'auth', storageKey: 'my-app.auth' };
-		const mine = token({ userId: 'me', exp: now() + 3600 });
-		localStorage.setItem('my-app.auth', JSON.stringify({ token: mine, user: { id: 'me' } }));
-		localStorage.setItem('thzero.auth', JSON.stringify({ token: token({ userId: 'other', exp: now() + 3600 }), user: { id: 'other' } }));
-		await service.initialize('c');
-		expect(user.token).toBe(mine);
-		expect(localStorage.getItem('thzero.auth')).not.toBeNull();
 	});
 
 	it('keeps going when storage is blocked', async () => {
