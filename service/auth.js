@@ -1,10 +1,10 @@
-import LibraryClientConstants from '@thzero/library_client/constants';
-import LibraryClientUtility from '@thzero/library_client/utility/index';
-import LibraryCommonUtility from '@thzero/library_common/utility/index';
+import LibraryClientConstants from '@thzero/library_client/constants.js';
+import LibraryClientUtility from '@thzero/library_client/utility/index.js';
+import LibraryCommonUtility from '@thzero/library_common/utility/index.js';
 
-import BaseAuthService from '@thzero/library_client/service/auth/index';
+import BaseAuthService from '@thzero/library_client/service/auth/index.js';
 
-import Constants from '../constants';
+import Constants from '../constants.js';
 
 // How long before the token expires it's renewed, and how long to wait before trying again when a
 // renewal couldn't reach the server.

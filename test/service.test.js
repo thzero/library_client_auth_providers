@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import LibraryClientConstants from '@thzero/library_client/constants';
+import LibraryClientConstants from '@thzero/library_client/constants.js';
 
-import Constants from '../constants';
-import AuthProvidersService from '../service/index';
-import { installBrowser, removeBrowser } from './browser';
+import Constants from '../constants.js';
+import AuthProvidersService from '../service/index.js';
+import { installBrowser, removeBrowser } from './browser.js';
 
 const external = {
 	firebase: { apiKey: 'key' },
