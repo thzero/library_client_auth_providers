@@ -1,8 +1,8 @@
-import LibraryClientConstants from '@thzero/library_client/constants';
+import LibraryClientConstants from '@thzero/library_client/constants.js';
 
-import Service from '@thzero/library_client/service/index';
+import Service from '@thzero/library_client/service/index.js';
 
-import Constants from '../constants';
+import Constants from '../constants.js';
 
 const DISCORD_AUTHORIZE = 'https://discord.com/oauth2/authorize';
 const OPENID_NS = 'http://specs.openid.net/auth/2.0';

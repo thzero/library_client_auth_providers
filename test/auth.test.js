@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import LibraryClientUtility from '@thzero/library_client/utility/index';
+import LibraryClientUtility from '@thzero/library_client/utility/index.js';
 
-import Constants from '../constants';
-import ServerTokenAuthService from '../service/auth';
-import { installBrowser, installChannels, removeBrowser, token } from './browser';
+import Constants from '../constants.js';
+import ServerTokenAuthService from '../service/auth.js';
+import { installBrowser, installChannels, removeBrowser, token } from './browser.js';
 
 let service;
 let user;

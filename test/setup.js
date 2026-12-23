@@ -1,9 +1,9 @@
 import { afterEach, beforeAll } from 'vitest';
 
 // library_common installs String.isNullOrEmpty and friends onto the global String
-import '@thzero/library_common/utility/string';
+import '@thzero/library_common/utility/string.js';
 
-import LibraryClientUtility from '@thzero/library_client/utility/index';
+import LibraryClientUtility from '@thzero/library_client/utility/index.js';
 
 // Tests assign stubs to the LibraryClientUtility globals ($injector, $store,
 // $EventBus, $navRouter, ...). After every test, put back what the file had once
